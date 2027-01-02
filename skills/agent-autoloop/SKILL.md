@@ -151,13 +151,13 @@ Claude 主任务要委托 Codex 操作网页时，从 `examples/recipes/browser-
   "trusted": [12345678],
   "agents": {
     "codex": null,
-    "claude": { "model": "gpt-6.2-sol", "effort": "xhigh" },
+    "claude": { "model": "gpt-6.3-astra", "effort": "medium" },
     "gemini": { "command": ["/绝对路径/reviewer", "{input}"] }
   }
 }
 ```
 
-`agents` 给每个 Agent 写一个审查器：`null` 是免审；`model`、`effort` 是内置 Codex 审查用的模型和推理深度，没写的那项用默认（`gpt-6.2-sol`、`high`）；`command` 换成一条命令，约定同 `review.command`。没列出的 Agent 和没声明来源的改动走默认审查，也就是 `review.command`，没写就是内置 Codex。免审的改动碰到 `xhigh` 的路径或打了 `deliver-review`，照样走默认审查，深度不变。
+`agents` 可以给每个 Agent 指定审查器。`null` 表示免审。`model` 和 `effort` 分别设置内置 Codex 的模型和推理深度，省略的字段使用默认值 `gpt-6.3-astra` 和 `medium`。`command` 的约定同 `review.command`。没列出的 Agent 和没声明来源的改动使用 `review.command`，未配置时使用内置 Codex。免审的改动碰到 `xhigh` 的路径或打了 `deliver-review`，照样走默认审查，深度不变。
 
 来源用提交状态声明。整份改动都是同一个 Agent 写的，才在要交付的提交上写这一条，说明里填 Agent 名字（小写字母开头，只用小写字母、数字和 `-`）：
 
@@ -219,6 +219,8 @@ gh api repos/owner/app/statuses/<完整提交编号> -f context=delivery-agent/<
 - `--toolkit owner/name` 在合并前核对项目装入的 `ops/delivery/` 与该工具仓库 main 一致。工具仓库自己使用源码。
 - `--progress-command /绝对路径/程序` 从标准输入收一条阶段快照，包括 `repo`、`number`、`head`、`phase`、`at`，已知时带 `merge`、`ship`、`detail`。展示失败不影响 GitHub 回执。
 - `--notify-command /绝对路径/程序` 从标准输入收 `{ "key": "…", "text": "…" }`。程序用 `key` 去重，在成功接收后返回零。这个模式下退回时流程给改动打上 `deliver-attended`，表示等交付的 Agent 接手：盯着的 Agent 读到结果、重新交付或推了新提交都算接手；退回半小时仍无人接手才把退回交给该程序通知负责人。`ask-owner` 也交给该程序转告；这个模式用中台复查每分钟重试暂时的 GitHub 或执行错误。
+
+未设置 `--notify-command` 时，合并冲突会在当前提交上标记交付失败，并用中台通知说明如何处理，不会反复重试同一提交。保留 `deliver` 标签，解决冲突后推送新提交，轮询会自动重新交付。这个模式不依赖 `deliver-attended`，也不产生无人接手事件。
 
 对应的轮询命令用 `poll.ts --dispatch owner/app owner/another`，每轮最多交回 100 个事件：超过时各仓库轮流出，前面的仓库积压再多也挡不住后面的；同一仓库先交最早的，其余等前面的处理掉再进来。规则按 `delivery.owner.app.pr`、`delivery.owner.app.issue` 和 `delivery.owner.app.unacknowledged` 路由给固定的仓库，其中最后一种在退回半小时仍无人接手时触发。中间的 `owner.app` 是小写的仓库全名；哪种事件的类型会超过协议的 64 个字符，就只把这种事件里的这一段截短，末尾接 `-` 和整段 SHA-256 的前 8 位，让类型正好 64 个字符（全名超过 40 个字符时 `unacknowledged` 先截短，超过 49、52 个字符时 `issue`、`pr` 也截短）。放得下的照原样。同组设置 `parallel` 控制总体并发，每个项目规则可按需设置 `maxActive`（如 1 到 3）；同仓库多个 PR 的审查、首次检查和发布跟踪会并行执行，只有最终同步与合并阶段按仓库串行加锁。
 

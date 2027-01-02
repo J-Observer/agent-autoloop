@@ -55,7 +55,8 @@ export function assignQueued(draft: Draft, run: Row) {
       : resetAt !== null && resetAt < Date.parse(run.not_before)
         ? { not_before: iso(resetAt) }
         : {};
-  const moved = agent === run.agent ? {} : { session: null, resume: wokenSession(draft, run, agent) };
+  const moved =
+    agent === run.agent ? {} : { session: null, resume: wokenSession(draft, run, agent), busy_session: null };
   put(draft, "runs", run.id, { agent, grp: rule.group, rules_version: config.version, ...moved, ...release });
 }
 
@@ -65,16 +66,23 @@ export function assignQueued(draft: Draft, run: Row) {
 function settleSession(draft: Draft, run: Row) {
   const rule = ruleNamed(draft, run.rule);
   const thread = { rule: run.rule, lane: run.lane };
+  // Re-evaluate a previous claim's exclusion on every new claim, including after an agent change.
+  const previous = run.busy_session;
+  if (previous) put(draft, "runs", run.id, { busy_session: null });
   const carried = run.session ?? run.resume;
-  let session = carried;
+  // A withheld id may predate a stop or reassignment. Recover explicit targets from this agent's
+  // answers and timers. Ordinary events must still follow the current thread's resume policy.
+  let session = carried ?? (previous ? wokenSession(draft, run, run.agent) : null);
   if (!session && rule?.resume) {
     const [last] = rows(draft.view, "runs", { ...thread, state: ["done", "nothing", "cancelled"] }, 1, true);
+    // A blocked resume keeps its target. Other stops still break the chain.
     if (last?.state !== "cancelled" && last?.agent === run.agent) session = last.session;
+    else if (last?.resume_blocked && last.agent === run.agent) session = last.session;
   }
   if (!session) return;
   const going = rows(draft.view, "runs", { ...thread, state: ["claimed", "unknown"] });
   if (going.some((other) => (other.session ?? other.resume) === session)) {
-    put(draft, "runs", run.id, nulls("session", "resume"));
+    put(draft, "runs", run.id, { ...nulls("session", "resume"), busy_session: session });
   } else if (session !== carried) put(draft, "runs", run.id, { resume: session });
 }
 
@@ -114,7 +122,7 @@ function cardFromReceipt(draft: Draft, run: Row, { source, session, hops }: Orig
   const origin = { source, agent: run.agent, session, run: run.id };
   const key = `thread:${run.rule}:${run.lane}:${name}`;
   // Closed as it's made, nothing open stops it coming again: a run trying again says it once.
-  if (fyi && rows(draft.view, "cards", { key, run_id: run.id }, 1).length) return;
+  if (fyi && rows(draft.view, "cards", { key, run_id: run.id, kind }, 1).length) return;
   // Keep the stored key for existing cards. Colons can occur in any part, so compare the thread separately too.
   const spec = { ...card, hops, key, kind, fyi, quiet, ...threadOf(run), ...origin };
   createCard(draft, spec, { rule: run.rule, lane: run.lane });
@@ -267,12 +275,15 @@ function retryLater(draft: Draft, run: Row, result: Result) {
   put(draft, "runs", id, {
     state: "queued",
     not_before: iso(notBefore),
-    ...(manual && { manual: 1 }),
+    // The owner's held-agent exception belongs to the one round they asked for. Keep it only when
+    // that round was queued behind this failed one; later automatic retries must respect the limit again.
+    manual: manual ? 1 : null,
     ...parked,
     ...failure,
   });
   // As kept by finish: the session can come in only with the result, after the row given here was read.
-  const own = draft.view.get("runs", id)!.session;
+  const current = draft.view.get("runs", id)!;
+  let own = current.session ?? current.resume;
   for (const other of waiting) {
     for (const link of rows(draft.view, "run_events", { run_id: other.id })) {
       put(draft, "run_events", `${id}:${link.event_id}`, { run_id: id, event_id: link.event_id });
@@ -280,10 +291,19 @@ function retryLater(draft: Draft, run: Row, result: Result) {
     }
     remove(draft, "runs", other.id);
     // A session goes with the agent that has it, and this round's own comes first.
-    if (other.resume && !own) put(draft, "runs", id, { resume: other.resume, agent: other.agent });
+    if (other.resume && !own) {
+      put(draft, "runs", id, { resume: other.resume, agent: other.agent });
+      own = other.resume;
+    }
   }
   // Told on the third go only, so a go handed to a fallback is told like any other: skipped, it would never be told.
-  if (!result.notice?.some((notice) => !notice.fyi) && attempts === 3) {
+  // Check the merged round: a more urgent event may have arrived while this attempt was running.
+  const quiet = rule.quietRetries;
+  if (
+    attempts === 3 &&
+    !result.notice?.some((notice) => !notice.fyi) &&
+    !(quiet && eventsOf(draft.view, id).every((event) => typeMatches(quiet, event.type)))
+  ) {
     const clock = { timeZone: draft.rules.timezone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" } as const;
     const time = new Intl.DateTimeFormat("zh-CN", clock).format(notBefore);
     const next = handedOn ? "已交给替补马上接着做" : `${time} 会自动再试`;
@@ -431,8 +451,16 @@ function finish(draft: Draft, id: number, token: string, given: unknown) {
     : run.usage;
   put(draft, "runs", id, { last_issued: run.issued, last_result: hash, issued: null, session, usage });
   let rejected: Rejected[] = [];
-  // Told to stop, one that failed first has stopped all the same: trying again would start what the owner ended.
-  if (result.outcome === "cancelled" || (result.outcome === "failed" && run.cancel_at)) {
+  if (
+    result.outcome === "cancelled" &&
+    !run.cancel_at &&
+    result.error?.trim() &&
+    ((result.session && session === (run.session ?? run.resume)) || (!result.session && run.busy_session))
+  ) {
+    // A refused resume never authorizes a fresh start, even on the next event. Old hubs still stop on cancelled.
+    put(draft, "runs", id, { session: session ?? run.busy_session, error: result.error, resume_blocked: 1 });
+    stopRun(draft, run, "blocked", result.summary || "续接已停下", result.error);
+  } else if (result.outcome === "cancelled" || (result.outcome === "failed" && run.cancel_at)) {
     // A failure here is the worker saying it couldn't see the stop finish: that, not "stopped", is what happened.
     const error = result.outcome === "failed" ? result.error?.trim().replace(/[。.]+$/, "") : undefined;
     cancelRun(draft, run, "已停止", { summary: result.summary ?? "", ...(error ? { error } : {}), cancel_at: null });
